@@ -39,7 +39,8 @@ async def async_unload_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
 ) -> bool:
-    hass.data[DOMAIN].pop(entry.entry_id)
+    hub = hass.data[DOMAIN].pop(entry.entry_id)
+    await hub.async_close()
 
     await async_unload_services(hass)
 

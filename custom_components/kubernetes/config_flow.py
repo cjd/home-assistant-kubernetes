@@ -23,9 +23,11 @@ async def validate_input(hass: HomeAssistant, data: dict) -> dict[str, Any]:
     hub = KubernetesHub(hass)
 
     await hub.async_start()
-
-    # do single request to validate authentification.
-    await hub.list_namespaces_func()()
+    try:
+        # do single request to validate authentification.
+        await hub.list_namespaces_func()()
+    finally:
+        await hub.async_close()
 
     return {"title": DOMAIN}
 

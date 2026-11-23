@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import logging
 import asyncio
+import ssl
 from datetime import datetime
 
+import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.entity_registry import (
@@ -12,6 +14,7 @@ from homeassistant.helpers.entity_registry import (
 )
 
 from kubernetes_asyncio import client, config, watch
+from kubernetes_asyncio.client import rest
 
 from .const import (
     CONF_FILE,
@@ -24,15 +27,78 @@ from .kubernetes_entity import KubernetesEntity
 _LOGGER = logging.getLogger(__name__)
 
 
+class _AsyncRESTClientObject(rest.RESTClientObject):
+    """RESTClientObject that uses a pre-built SSLContext created off the event loop."""
+
+    def __init__(self, configuration, ssl_context: ssl.SSLContext, maxsize=None):
+        if maxsize is None:
+            maxsize = configuration.connection_pool_maxsize
+
+        connector = aiohttp.TCPConnector(limit=maxsize, ssl=ssl_context)
+        self.proxy = configuration.proxy
+        self.proxy_headers = configuration.proxy_headers
+        self.pool_manager = aiohttp.ClientSession(
+            connector=connector,
+            trust_env=True,
+            read_bufsize=2**21,
+        )
+
+
+class _PrebuiltApiClient(client.ApiClient):
+    """ApiClient that builds its RESTClientObject using a pre-built SSLContext."""
+
+    def __init__(
+        self, configuration: client.Configuration, ssl_context: ssl.SSLContext
+    ):
+        self.configuration = configuration
+        self.pool_threads = 1
+        self.rest_client = _AsyncRESTClientObject(configuration, ssl_context)
+        self.default_headers = {}
+        self.cookie = None
+        self.user_agent = "OpenAPI-Generator/23.6.0/python"
+        self.client_side_validation = configuration.client_side_validation
+
+
+def _load_config_and_ssl(
+    config_file: str,
+) -> tuple[client.Configuration, ssl.SSLContext]:
+    """Load kubeconfig and construct SSLContext in an executor thread."""
+    configuration = client.Configuration()
+    asyncio.run(
+        config.load_kube_config(
+            config_file=config_file,
+            client_configuration=configuration,
+        )
+    )
+    ssl_context = ssl.create_default_context(cafile=configuration.ssl_ca_cert)
+    if configuration.cert_file:
+        ssl_context.load_cert_chain(
+            configuration.cert_file, keyfile=configuration.key_file
+        )
+    if not configuration.verify_ssl:
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
+    return configuration, ssl_context
+
+
 class KubernetesHub:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry = None) -> None:
         self.hass = hass
         self.entry = entry
+        self.api_client: client.ApiClient | None = None
 
     async def async_start(self):
-        await config.load_kube_config(config_file=self.hass.config.path(CONF_FILE))
-        self.core_v1 = client.CoreV1Api()
-        self.apps_v1 = client.AppsV1Api()
+        configuration, ssl_context = await self.hass.async_add_executor_job(
+            _load_config_and_ssl, self.hass.config.path(CONF_FILE)
+        )
+        self.api_client = _PrebuiltApiClient(configuration, ssl_context)
+        self.core_v1 = client.CoreV1Api(self.api_client)
+        self.apps_v1 = client.AppsV1Api(self.api_client)
+
+    async def async_close(self):
+        if self.api_client is not None:
+            await self.api_client.close()
+            self.api_client = None
 
     async def async_start_listener(self, async_add_entities, list_func, listener_class):
         asyncio.create_task(
