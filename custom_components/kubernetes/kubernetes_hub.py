@@ -59,6 +59,22 @@ class _PrebuiltApiClient(client.ApiClient):
         self.client_side_validation = configuration.client_side_validation
 
 
+class _HubWatch(watch.Watch):
+    """Watch that reuses the hub's pre-built ApiClient for deserialization."""
+
+    def __init__(self, api_client: client.ApiClient, return_type=None):
+        self._raw_return_type = return_type
+        self._stop = False
+        self._api_client = api_client
+        self.resource_version = None
+        self.resp = None
+
+    async def close(self):
+        if self.resp is not None:
+            self.resp.release()
+            self.resp = None
+
+
 def _load_config_and_ssl(
     config_file: str,
 ) -> tuple[client.Configuration, ssl.SSLContext]:
@@ -140,7 +156,7 @@ class KubernetesHub:
         entities = {}
         registry = async_get(self.hass)
 
-        w = watch.Watch()
+        w = _HubWatch(self.api_client)
         while True:
             resource_version = await self.setup_entities(
                 async_add_entities, list_func, entity_class, entities
