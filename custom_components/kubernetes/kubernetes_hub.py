@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import asyncio
 import ssl
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import aiohttp
 from homeassistant.core import HomeAssistant
@@ -12,6 +12,7 @@ from homeassistant.helpers.entity_registry import (
     async_get,
     async_entries_for_config_entry,
 )
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from kubernetes_asyncio import client, config, watch
 from kubernetes_asyncio.client import rest
@@ -97,11 +98,60 @@ def _load_config_and_ssl(
     return configuration, ssl_context
 
 
+
+_CPU_SUFFIXES = {
+    "n": 1e-9,
+    "u": 1e-6,
+    "m": 1e-3,
+    "k": 1e3,
+    "M": 1e6,
+    "G": 1e9,
+    "T": 1e12,
+}
+
+_MEM_SUFFIXES = {
+    "Ki": 1024,
+    "Mi": 1024**2,
+    "Gi": 1024**3,
+    "Ti": 1024**4,
+    "Pi": 1024**5,
+    "K": 1000,
+    "M": 1000**2,
+    "G": 1000**3,
+    "T": 1000**4,
+    "P": 1000**5,
+}
+
+
+def parse_cpu_cores(value: str | None) -> float:
+    """Parse a Kubernetes CPU quantity string into cores."""
+    if not value:
+        return 0.0
+    s = str(value).strip()
+    for suffix, mult in _CPU_SUFFIXES.items():
+        if s.endswith(suffix):
+            return float(s[: -len(suffix)]) * mult
+    return float(s)
+
+
+def parse_memory_bytes(value: str | None) -> float:
+    """Parse a Kubernetes memory quantity string into bytes."""
+    if not value:
+        return 0.0
+    s = str(value).strip()
+    for suffix, mult in _MEM_SUFFIXES.items():
+        if s.endswith(suffix):
+            return float(s[: -len(suffix)]) * mult
+    return float(s)
+
+
 class KubernetesHub:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry = None) -> None:
         self.hass = hass
         self.entry = entry
         self.api_client: client.ApiClient | None = None
+        self.custom_objects: client.CustomObjectsApi | None = None
+        self.metrics_coordinator: DataUpdateCoordinator | None = None
 
     async def async_start(self):
         configuration, ssl_context = await self.hass.async_add_executor_job(
@@ -110,6 +160,165 @@ class KubernetesHub:
         self.api_client = _PrebuiltApiClient(configuration, ssl_context)
         self.core_v1 = client.CoreV1Api(self.api_client)
         self.apps_v1 = client.AppsV1Api(self.api_client)
+        self.custom_objects = client.CustomObjectsApi(self.api_client)
+
+        self.metrics_coordinator = DataUpdateCoordinator(
+            self.hass,
+            _LOGGER,
+            name="kubernetes_metrics",
+            update_method=self._async_fetch_cluster_metrics,
+            update_interval=timedelta(seconds=30),
+        )
+        await self.metrics_coordinator.async_config_entry_first_refresh()
+
+    async def _async_fetch_cluster_metrics(self) -> dict:
+        """Fetch node metrics, pod/deployment summaries, and Longhorn health."""
+        if self.api_client is None:
+            raise UpdateFailed("Kubernetes API client not initialized")
+
+        results = await asyncio.gather(
+            self.core_v1.list_node(),
+            self.custom_objects.list_cluster_custom_object(
+                "metrics.k8s.io", "v1beta1", "nodes"
+            ),
+            self.core_v1.list_pod_for_all_namespaces(),
+            self.apps_v1.list_deployment_for_all_namespaces(),
+            self.custom_objects.list_namespaced_custom_object(
+                "longhorn.io", "v1beta2", "longhorn-system", "volumes"
+            ),
+            self.custom_objects.list_namespaced_custom_object(
+                "longhorn.io", "v1beta2", "longhorn-system", "nodes"
+            ),
+            return_exceptions=True,
+        )
+
+        nodes_resp, metrics_resp, pods_resp, deps_resp, lh_vols_resp, lh_nodes_resp = results
+
+        if isinstance(nodes_resp, Exception):
+            raise UpdateFailed(f"Failed to list Kubernetes nodes: {nodes_resp}")
+
+        # Pods & restarts
+        pods_by_node: dict[str, int] = {}
+        pods_summary = {
+            "total": 0,
+            "running": 0,
+            "pending": 0,
+            "failed": 0,
+            "succeeded": 0,
+            "restarts": 0,
+        }
+        if isinstance(pods_resp, Exception):
+            _LOGGER.warning("Failed to list pods: %s", pods_resp)
+        else:
+            for pod in pods_resp.items:
+                pods_summary["total"] += 1
+                phase = (pod.status.phase or "").lower() if pod.status else ""
+                if phase in pods_summary:
+                    pods_summary[phase] += 1
+                if pod.spec and pod.spec.node_name:
+                    pods_by_node[pod.spec.node_name] = pods_by_node.get(pod.spec.node_name, 0) + 1
+                if pod.status:
+                    for cs in (pod.status.container_statuses or []) + (
+                        pod.status.init_container_statuses or []
+                    ):
+                        pods_summary["restarts"] += cs.restart_count or 0
+
+        # Deployments
+        deps_summary = {"total": 0, "ready": 0}
+        if isinstance(deps_resp, Exception):
+            _LOGGER.warning("Failed to list deployments: %s", deps_resp)
+        else:
+            for dep in deps_resp.items:
+                deps_summary["total"] += 1
+                desired = dep.spec.replicas if dep.spec and dep.spec.replicas is not None else 0
+                ready = dep.status.ready_replicas if dep.status and dep.status.ready_replicas is not None else 0
+                if ready >= desired:
+                    deps_summary["ready"] += 1
+
+        # Node metrics
+        usage_by_node: dict[str, dict] = {}
+        if isinstance(metrics_resp, Exception):
+            _LOGGER.warning("Failed to fetch metrics.k8s.io node metrics: %s", metrics_resp)
+        else:
+            for item in metrics_resp.get("items", []):
+                name = item.get("metadata", {}).get("name")
+                if name:
+                    usage_by_node[name] = item.get("usage", {})
+
+        nodes_data: dict[str, dict] = {}
+        for node in nodes_resp.items:
+            name = node.metadata.name
+            alloc = (node.status.allocatable or {}) if node.status else {}
+            cpu_alloc = parse_cpu_cores(alloc.get("cpu"))
+            mem_alloc = parse_memory_bytes(alloc.get("memory"))
+
+            usage = usage_by_node.get(name, {})
+            cpu_used = parse_cpu_cores(usage.get("cpu"))
+            mem_used = parse_memory_bytes(usage.get("memory"))
+
+            cpu_pct = round((cpu_used / cpu_alloc) * 100, 1) if cpu_alloc > 0 and "cpu" in usage else None
+            mem_pct = round((mem_used / mem_alloc) * 100, 1) if mem_alloc > 0 and "memory" in usage else None
+
+            nodes_data[name] = {
+                "cpu_percent": cpu_pct,
+                "memory_percent": mem_pct,
+                "cpu_cores_used": round(cpu_used, 3) if "cpu" in usage else None,
+                "cpu_cores_allocatable": round(cpu_alloc, 2),
+                "memory_gib_used": round(mem_used / (1024**3), 2) if "memory" in usage else None,
+                "memory_gib_allocatable": round(mem_alloc / (1024**3), 2),
+                "pods": pods_by_node.get(name, 0),
+            }
+
+        # Longhorn health
+        longhorn_data = {
+            "health": "Unavailable",
+            "total_volumes": 0,
+            "healthy_volumes": 0,
+            "degraded_volumes": 0,
+            "faulted_volumes": 0,
+            "nodes_schedulable": 0,
+            "nodes_total": 0,
+        }
+        if isinstance(lh_vols_resp, Exception):
+            _LOGGER.debug("Longhorn volumes unavailable: %s", lh_vols_resp)
+        else:
+            vols = lh_vols_resp.get("items", [])
+            longhorn_data["total_volumes"] = len(vols)
+            for vol in vols:
+                robustness = (vol.get("status", {}).get("robustness") or "").lower()
+                if robustness == "healthy":
+                    longhorn_data["healthy_volumes"] += 1
+                elif robustness == "degraded":
+                    longhorn_data["degraded_volumes"] += 1
+                elif robustness == "faulted":
+                    longhorn_data["faulted_volumes"] += 1
+
+            if longhorn_data["faulted_volumes"] > 0:
+                longhorn_data["health"] = "Faulted"
+            elif longhorn_data["degraded_volumes"] > 0:
+                longhorn_data["health"] = "Degraded"
+            else:
+                longhorn_data["health"] = "Healthy"
+
+        if not isinstance(lh_nodes_resp, Exception):
+            lh_nodes = lh_nodes_resp.get("items", [])
+            longhorn_data["nodes_total"] = len(lh_nodes)
+            for lh_node in lh_nodes:
+                if lh_node.get("spec", {}).get("allowScheduling", False):
+                    conditions = lh_node.get("status", {}).get("conditions", [])
+                    ready = any(
+                        c.get("type") == "Ready" and c.get("status") == "True"
+                        for c in conditions
+                    )
+                    if ready:
+                        longhorn_data["nodes_schedulable"] += 1
+
+        return {
+            "nodes": nodes_data,
+            "pods": pods_summary,
+            "deployments": deps_summary,
+            "longhorn": longhorn_data,
+        }
 
     async def async_close(self):
         if self.api_client is not None:

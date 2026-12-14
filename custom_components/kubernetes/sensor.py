@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .sensors.node_sensor import async_setup_entry as async_node_setup_entry
+from .sensors.cluster_metrics_sensor import async_setup_entry as async_cluster_metrics_setup_entry
 #from .sensors.deployment_sensor import async_setup_entry as async_deployment_setup_entry
 #from .sensors.daemon_set_sensor import async_setup_entry as async_daemon_set_setup_entry
 #from .sensors.pod_sensor import async_setup_entry as async_pod_setup_entry
@@ -22,6 +23,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     await async_node_setup_entry(hass, entry, async_add_entities)
+    await async_cluster_metrics_setup_entry(hass, entry, async_add_entities)
     #await async_deployment_setup_entry(hass, entry, async_add_entities)
     #await async_daemon_set_setup_entry(hass, entry, async_add_entities)
     #await async_pod_setup_entry(hass, entry, async_add_entities)
