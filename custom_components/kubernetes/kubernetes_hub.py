@@ -189,10 +189,11 @@ class KubernetesHub:
             self.custom_objects.list_namespaced_custom_object(
                 "longhorn.io", "v1beta2", "longhorn-system", "nodes"
             ),
+            self.apps_v1.list_stateful_set_for_all_namespaces(),
             return_exceptions=True,
         )
 
-        nodes_resp, metrics_resp, pods_resp, deps_resp, lh_vols_resp, lh_nodes_resp = results
+        nodes_resp, metrics_resp, pods_resp, deps_resp, lh_vols_resp, lh_nodes_resp, sts_resp = results
 
         if isinstance(nodes_resp, Exception):
             raise UpdateFailed(f"Failed to list Kubernetes nodes: {nodes_resp}")
@@ -223,8 +224,13 @@ class KubernetesHub:
                     ):
                         pods_summary["restarts"] += cs.restart_count or 0
 
-        # Deployments
+        # Deployments & key service health
         deps_summary = {"total": 0, "ready": 0}
+        services_health = {
+            "argocd": "Unavailable",
+            "traefik": "Unavailable",
+            "mqtt": "Unavailable",
+        }
         if isinstance(deps_resp, Exception):
             _LOGGER.warning("Failed to list deployments: %s", deps_resp)
         else:
@@ -234,6 +240,21 @@ class KubernetesHub:
                 ready = dep.status.ready_replicas if dep.status and dep.status.ready_replicas is not None else 0
                 if ready >= desired:
                     deps_summary["ready"] += 1
+                ns = dep.metadata.namespace
+                dname = dep.metadata.name
+                if (ns, dname) == ("argocd", "argocd-server"):
+                    services_health["argocd"] = "Healthy" if ready >= desired > 0 else ("Degraded" if ready > 0 else "Down")
+                elif (ns, dname) == ("default", "traefik"):
+                    services_health["traefik"] = "Healthy" if ready >= desired > 0 else ("Degraded" if ready > 0 else "Down")
+
+        if isinstance(sts_resp, Exception):
+            _LOGGER.warning("Failed to list statefulsets: %s", sts_resp)
+        else:
+            for sts in sts_resp.items:
+                if (sts.metadata.namespace, sts.metadata.name) == ("default", "mqtt"):
+                    desired = sts.spec.replicas if sts.spec and sts.spec.replicas is not None else 0
+                    ready = sts.status.ready_replicas if sts.status and sts.status.ready_replicas is not None else 0
+                    services_health["mqtt"] = "Healthy" if ready >= desired > 0 else ("Degraded" if ready > 0 else "Down")
 
         # Node metrics
         usage_by_node: dict[str, dict] = {}
@@ -318,6 +339,7 @@ class KubernetesHub:
             "pods": pods_summary,
             "deployments": deps_summary,
             "longhorn": longhorn_data,
+            "services": services_health,
         }
 
     async def async_close(self):

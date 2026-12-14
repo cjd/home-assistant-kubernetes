@@ -34,6 +34,9 @@ async def async_setup_entry(
         ClusterRestartsSensor(coordinator),
         ClusterDeploymentsSensor(coordinator),
         LonghornHealthSensor(coordinator),
+        ServiceHealthSensor(coordinator, "argocd", "Kubernetes ArgoCD Health", "mdi:sync"),
+        ServiceHealthSensor(coordinator, "traefik", "Kubernetes Traefik Health", "mdi:web"),
+        ServiceHealthSensor(coordinator, "mqtt", "Kubernetes MQTT Health", "mdi:lan-connect"),
     ]
 
     known_nodes: set[str] = set()
@@ -231,3 +234,18 @@ class LonghornHealthSensor(CoordinatorEntity, SensorEntity):
             "nodes_schedulable": lh.get("nodes_schedulable", 0),
             "nodes_total": lh.get("nodes_total", 0),
         }
+
+
+class ServiceHealthSensor(CoordinatorEntity, SensorEntity):
+    """Health status for a core cluster service (ArgoCD, Traefik, MQTT)."""
+
+    def __init__(self, coordinator, key: str, name: str, icon: str) -> None:
+        super().__init__(coordinator)
+        self._key = key
+        self._attr_unique_id = f"k8s_service_{key}_health"
+        self._attr_name = name
+        self._attr_icon = icon
+
+    @property
+    def native_value(self):
+        return (self.coordinator.data or {}).get("services", {}).get(self._key)
