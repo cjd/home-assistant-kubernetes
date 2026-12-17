@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import logging
 import asyncio
+import json
+import logging
 import ssl
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from homeassistant.core import HomeAssistant
@@ -95,6 +96,7 @@ def _load_config_and_ssl(
     if not configuration.verify_ssl:
         ssl_context.check_hostname = False
         ssl_context.verify_mode = ssl.CERT_NONE
+    configuration.client_side_validation = False
     return configuration, ssl_context
 
 
@@ -152,6 +154,8 @@ class KubernetesHub:
         self.api_client: client.ApiClient | None = None
         self.custom_objects: client.CustomObjectsApi | None = None
         self.metrics_coordinator: DataUpdateCoordinator | None = None
+        self._tasks: list[asyncio.Task] = []
+        self._watches: list[_HubWatch] = []
 
     async def async_start(self):
         configuration, ssl_context = await self.hass.async_add_executor_job(
@@ -169,7 +173,26 @@ class KubernetesHub:
             update_method=self._async_fetch_cluster_metrics,
             update_interval=timedelta(seconds=30),
         )
-        await self.metrics_coordinator.async_config_entry_first_refresh()
+        try:
+            await self.metrics_coordinator.async_config_entry_first_refresh()
+        except Exception:
+            await self.async_close()
+            raise
+
+    async def _fetch_json(self, coro) -> dict:
+        """Execute a Kubernetes API call with _preload_content=False and decode JSON off the event loop."""
+        resp = await coro
+        try:
+            raw = await resp.read()
+            if not 200 <= resp.status <= 299:
+                body = raw.decode("utf-8", errors="replace")[:200]
+                raise client.exceptions.ApiException(
+                    status=resp.status,
+                    reason=f"{resp.reason}: {body}",
+                )
+        finally:
+            resp.release()
+        return await self.hass.async_add_executor_job(json.loads, raw)
 
     async def _async_fetch_cluster_metrics(self) -> dict:
         """Fetch node metrics, pod/deployment summaries, and Longhorn health."""
@@ -177,23 +200,57 @@ class KubernetesHub:
             raise UpdateFailed("Kubernetes API client not initialized")
 
         results = await asyncio.gather(
-            self.core_v1.list_node(),
-            self.custom_objects.list_cluster_custom_object(
-                "metrics.k8s.io", "v1beta1", "nodes"
+            self._fetch_json(
+                self.core_v1.list_node(_preload_content=False, _request_timeout=10)
             ),
-            self.core_v1.list_pod_for_all_namespaces(),
-            self.apps_v1.list_deployment_for_all_namespaces(),
-            self.custom_objects.list_namespaced_custom_object(
-                "longhorn.io", "v1beta2", "longhorn-system", "volumes"
+            self._fetch_json(
+                self.custom_objects.list_cluster_custom_object(
+                    "metrics.k8s.io",
+                    "v1beta1",
+                    "nodes",
+                    _preload_content=False,
+                    _request_timeout=10,
+                )
             ),
-            self.custom_objects.list_namespaced_custom_object(
-                "longhorn.io", "v1beta2", "longhorn-system", "nodes"
+            self._fetch_json(
+                self.core_v1.list_pod_for_all_namespaces(
+                    _preload_content=False, _request_timeout=10
+                )
             ),
-            self.apps_v1.list_stateful_set_for_all_namespaces(),
+            self._fetch_json(
+                self.apps_v1.list_deployment_for_all_namespaces(
+                    _preload_content=False, _request_timeout=10
+                )
+            ),
+            self._fetch_json(
+                self.custom_objects.list_namespaced_custom_object(
+                    "longhorn.io",
+                    "v1beta2",
+                    "longhorn-system",
+                    "volumes",
+                    _preload_content=False,
+                    _request_timeout=10,
+                )
+            ),
+            self._fetch_json(
+                self.custom_objects.list_namespaced_custom_object(
+                    "longhorn.io",
+                    "v1beta2",
+                    "longhorn-system",
+                    "nodes",
+                    _preload_content=False,
+                    _request_timeout=10,
+                )
+            ),
+            self._fetch_json(
+                self.apps_v1.read_namespaced_stateful_set(
+                    "mqtt", "default", _preload_content=False, _request_timeout=10
+                )
+            ),
             return_exceptions=True,
         )
 
-        nodes_resp, metrics_resp, pods_resp, deps_resp, lh_vols_resp, lh_nodes_resp, sts_resp = results
+        nodes_resp, metrics_resp, pods_resp, deps_resp, lh_vols_resp, lh_nodes_resp, mqtt_sts_resp = results
 
         if isinstance(nodes_resp, Exception):
             raise UpdateFailed(f"Failed to list Kubernetes nodes: {nodes_resp}")
@@ -211,18 +268,20 @@ class KubernetesHub:
         if isinstance(pods_resp, Exception):
             _LOGGER.warning("Failed to list pods: %s", pods_resp)
         else:
-            for pod in pods_resp.items:
+            for pod in pods_resp.get("items", []):
                 pods_summary["total"] += 1
-                phase = (pod.status.phase or "").lower() if pod.status else ""
+                status = pod.get("status") or {}
+                spec = pod.get("spec") or {}
+                phase = (status.get("phase") or "").lower()
                 if phase in pods_summary:
                     pods_summary[phase] += 1
-                if pod.spec and pod.spec.node_name:
-                    pods_by_node[pod.spec.node_name] = pods_by_node.get(pod.spec.node_name, 0) + 1
-                if pod.status:
-                    for cs in (pod.status.container_statuses or []) + (
-                        pod.status.init_container_statuses or []
-                    ):
-                        pods_summary["restarts"] += cs.restart_count or 0
+                node_name = spec.get("nodeName")
+                if node_name:
+                    pods_by_node[node_name] = pods_by_node.get(node_name, 0) + 1
+                for cs in (status.get("containerStatuses") or []) + (
+                    status.get("initContainerStatuses") or []
+                ):
+                    pods_summary["restarts"] += cs.get("restartCount") or 0
 
         # Deployments & key service health
         deps_summary = {"total": 0, "ready": 0}
@@ -234,27 +293,30 @@ class KubernetesHub:
         if isinstance(deps_resp, Exception):
             _LOGGER.warning("Failed to list deployments: %s", deps_resp)
         else:
-            for dep in deps_resp.items:
+            for dep in deps_resp.get("items", []):
                 deps_summary["total"] += 1
-                desired = dep.spec.replicas if dep.spec and dep.spec.replicas is not None else 0
-                ready = dep.status.ready_replicas if dep.status and dep.status.ready_replicas is not None else 0
+                meta = dep.get("metadata") or {}
+                spec = dep.get("spec") or {}
+                status = dep.get("status") or {}
+                desired = spec.get("replicas") if spec.get("replicas") is not None else 0
+                ready = status.get("readyReplicas") if status.get("readyReplicas") is not None else 0
                 if ready >= desired:
                     deps_summary["ready"] += 1
-                ns = dep.metadata.namespace
-                dname = dep.metadata.name
+                ns = meta.get("namespace")
+                dname = meta.get("name")
                 if (ns, dname) == ("argocd", "argocd-server"):
                     services_health["argocd"] = "Healthy" if ready >= desired > 0 else ("Degraded" if ready > 0 else "Down")
                 elif (ns, dname) == ("default", "traefik"):
                     services_health["traefik"] = "Healthy" if ready >= desired > 0 else ("Degraded" if ready > 0 else "Down")
 
-        if isinstance(sts_resp, Exception):
-            _LOGGER.warning("Failed to list statefulsets: %s", sts_resp)
+        if isinstance(mqtt_sts_resp, Exception):
+            _LOGGER.warning("Failed to read default/mqtt statefulset: %s", mqtt_sts_resp)
         else:
-            for sts in sts_resp.items:
-                if (sts.metadata.namespace, sts.metadata.name) == ("default", "mqtt"):
-                    desired = sts.spec.replicas if sts.spec and sts.spec.replicas is not None else 0
-                    ready = sts.status.ready_replicas if sts.status and sts.status.ready_replicas is not None else 0
-                    services_health["mqtt"] = "Healthy" if ready >= desired > 0 else ("Degraded" if ready > 0 else "Down")
+            spec = mqtt_sts_resp.get("spec") or {}
+            status = mqtt_sts_resp.get("status") or {}
+            desired = spec.get("replicas") if spec.get("replicas") is not None else 0
+            ready = status.get("readyReplicas") if status.get("readyReplicas") is not None else 0
+            services_health["mqtt"] = "Healthy" if ready >= desired > 0 else ("Degraded" if ready > 0 else "Down")
 
         # Node metrics
         usage_by_node: dict[str, dict] = {}
@@ -267,9 +329,14 @@ class KubernetesHub:
                     usage_by_node[name] = item.get("usage", {})
 
         nodes_data: dict[str, dict] = {}
-        for node in nodes_resp.items:
-            name = node.metadata.name
-            alloc = (node.status.allocatable or {}) if node.status else {}
+        for node in nodes_resp.get("items", []):
+            meta = node.get("metadata") or {}
+            name = meta.get("name")
+            if not name:
+                continue
+            spec = node.get("spec") or {}
+            status = node.get("status") or {}
+            alloc = status.get("allocatable") or {}
             cpu_alloc = parse_cpu_cores(alloc.get("cpu"))
             mem_alloc = parse_memory_bytes(alloc.get("memory"))
 
@@ -280,7 +347,19 @@ class KubernetesHub:
             cpu_pct = round((cpu_used / cpu_alloc) * 100, 1) if cpu_alloc > 0 and "cpu" in usage else None
             mem_pct = round((mem_used / mem_alloc) * 100, 1) if mem_alloc > 0 and "memory" in usage else None
 
+            ready_reason = next(
+                (
+                    c.get("reason")
+                    for c in (status.get("conditions") or [])
+                    if c.get("type") == "Ready"
+                ),
+                None,
+            )
+
             nodes_data[name] = {
+                "uid": meta.get("uid"),
+                "unschedulable": bool(spec.get("unschedulable", False)),
+                "ready_reason": ready_reason,
                 "cpu_percent": cpu_pct,
                 "memory_percent": mem_pct,
                 "cpu_cores_used": round(cpu_used, 3) if "cpu" in usage else None,
@@ -343,13 +422,33 @@ class KubernetesHub:
         }
 
     async def async_close(self):
+        for w in list(self._watches):
+            w.stop()
+            await w.close()
+        self._watches.clear()
+
+        if self._tasks:
+            tasks = list(self._tasks)
+            self._tasks.clear()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
         if self.api_client is not None:
             await self.api_client.close()
             self.api_client = None
 
     async def async_start_listener(self, async_add_entities, list_func, listener_class):
-        asyncio.create_task(
-            self.subscribe_events(async_add_entities, list_func, listener_class)
+        coro = self.subscribe_events(async_add_entities, list_func, listener_class)
+        if self.entry is not None:
+            task = self.entry.async_create_background_task(
+                self.hass, coro, name=f"kubernetes_watch_{listener_class.kind()}"
+            )
+        else:
+            task = asyncio.create_task(coro)
+        self._tasks.append(task)
+        task.add_done_callback(
+            lambda t: self._tasks.remove(t) if t in self._tasks else None
         )
 
     async def setup_entities(
@@ -386,46 +485,70 @@ class KubernetesHub:
     async def subscribe_events(self, async_add_entities, list_func, entity_class):
         entities = {}
         registry = async_get(self.hass)
+        backoff = 5
 
         w = _HubWatch(self.api_client)
-        while True:
-            resource_version = await self.setup_entities(
-                async_add_entities, list_func, entity_class, entities
-            )
+        self._watches.append(w)
+        try:
+            while True:
+                try:
+                    resource_version = await self.setup_entities(
+                        async_add_entities, list_func, entity_class, entities
+                    )
 
-            try:
-                async for event in w.stream(
-                    list_func, resource_version=resource_version
-                ):
-                    resource = event["object"]
-                    eventType = event["type"]
+                    async for event in w.stream(
+                        list_func,
+                        resource_version=resource_version,
+                        timeout_seconds=300,
+                    ):
+                        backoff = 5
+                        resource = event["object"]
+                        eventType = event["type"]
 
-                    if eventType == "ADDED" and resource.metadata.uid not in entities:
-                        sensor = entity_class(self, resource)
-                        entities[resource.metadata.uid] = sensor
-                        async_add_entities([sensor])
-                    else:
-                        if resource.metadata.uid not in entities:
-                            _LOGGER.warning(
-                                f"received {eventType} event for non existing entity {resource.metadata.name}"
-                            )
-                            continue
+                        if eventType == "ADDED" and resource.metadata.uid not in entities:
+                            sensor = entity_class(self, resource)
+                            entities[resource.metadata.uid] = sensor
+                            async_add_entities([sensor])
+                        else:
+                            if resource.metadata.uid not in entities:
+                                _LOGGER.warning(
+                                    f"received {eventType} event for non existing entity {resource.metadata.name}"
+                                )
+                                continue
 
-                        if (
-                            eventType == "MODIFIED"
-                            and resource.metadata.uid in entities
-                        ):
-                            entities[resource.metadata.uid].setData(resource)
-                        elif (
-                            eventType == "DELETED" and resource.metadata.uid in entities
-                        ):
-                            registry.async_remove(
-                                entities[resource.metadata.uid].entity_id
-                            )
-                            entities.pop(resource.metadata.uid)
+                            if (
+                                eventType == "MODIFIED"
+                                and resource.metadata.uid in entities
+                            ):
+                                entities[resource.metadata.uid].setData(resource)
+                            elif (
+                                eventType == "DELETED" and resource.metadata.uid in entities
+                            ):
+                                registry.async_remove(
+                                    entities[resource.metadata.uid].entity_id
+                                )
+                                entities.pop(resource.metadata.uid)
 
-            except client.exceptions.ApiException as err:
-                _LOGGER.error(f"api exception for {entity_class.kind()} watcher: {err}")
+                except asyncio.CancelledError:
+                    raise
+                except (
+                    client.exceptions.ApiException,
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                ) as err:
+                    _LOGGER.error(
+                        "error in %s watcher (retrying in %ss): %s",
+                        entity_class.kind(),
+                        backoff,
+                        err,
+                    )
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 60)
+        finally:
+            w.stop()
+            await w.close()
+            if w in self._watches:
+                self._watches.remove(w)
 
     def list_nodes_func(self):
         return self.core_v1.list_node
@@ -445,7 +568,11 @@ class KubernetesHub:
     async def set_unschedulable(self, node: str, unschedulable: bool):
         body = {"spec": {"unschedulable": unschedulable}}
 
-        await self.core_v1.patch_node(node, body)
+        await self._fetch_json(
+            self.core_v1.patch_node(
+                node, body, _preload_content=False, _request_timeout=10
+            )
+        )
 
     async def set_image(self, entity: KubernetesEntity, container: str, image: str):
         for existingContainer in entity.getData().spec.template.spec.containers:
@@ -463,7 +590,9 @@ class KubernetesHub:
                     "metadata": {
                         "annotations": {
                             "home-assistant/restartAt": str(
-                                datetime.utcnow().isoformat("T") + "Z"
+                                datetime.now(timezone.utc)
+                                .isoformat()
+                                .replace("+00:00", "Z")
                             )
                         }
                     },

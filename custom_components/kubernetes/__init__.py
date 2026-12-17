@@ -39,9 +39,11 @@ async def async_unload_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
 ) -> bool:
-    hub = hass.data[DOMAIN].pop(entry.entry_id)
-    await hub.async_close()
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, ["sensor"])
+    if unload_ok:
+        hub = hass.data[DOMAIN].pop(entry.entry_id)
+        await hub.async_close()
+        if not hass.data[DOMAIN]:
+            await async_unload_services(hass)
 
-    await async_unload_services(hass)
-
-    return True
+    return unload_ok
